@@ -207,3 +207,9 @@ body[data-phase="done"] .mascot{z-index:15}
 @keyframes companion-chomp{22%{transform:translateX(-7px) scale(.9) rotate(7deg)}42%{transform:translateX(11px) scale(1.24) rotate(-9deg)}58%{transform:translateX(5px) scale(1.02)}74%{transform:translateX(9px) scale(1.18) rotate(-7deg)}}
 .low-power .mascot:not(.poked):not(.celebrate) img{animation-play-state:paused}
 @media(prefers-reduced-motion:reduce){.mascot img{animation:none!important}}
+
+/* Endless mode */
+#round-dots i[hidden]{display:none}
+#round-dots i.strike{background:#ff5252;box-shadow:0 0 0 2px #060d1a,0 0 8px #ff5252b3}
+.strike-text{color:#ff5252}
+.surface-btn{display:block;margin:14px auto 0;font-size:16px;letter-spacing:.12em}

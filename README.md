@@ -23,6 +23,12 @@ Open `http://localhost:3051`. Wrangler runs a local Worker, SQLite-backed D1, an
 
 The included independent sample bank is small and visibly labeled. Production can synchronize the current reference day's publicly exposed prompts and prepared answer tiers; these snapshots and production player records are **not** distributed with this repository. No player answers are sent to the reference service. If the reference is unavailable for a new day, a labeled sample bank keeps the game playable. This dependency can be disabled with `REFERENCE_SYNC=false`.
 
+## Endless mode
+
+Besides the daily dive and practice, **Endless ∞** keeps asking prompts until you collect three strikes. A strike is a miss (the clock ran out) or a Plankton answer, the one everyone blurts out. You can also tap **Surface now** between prompts to end the run and bank your depth. Endless runs are stored as `practice` runs with `endless=1`, so they never touch daily statistics, streaks or the one-daily-dive rule.
+
+The server picks every prompt and remembers it in `run_prompts`, so the client cannot choose or replay questions. Prompts come from the independent bank in `src/bank.mjs` (add your own there), the seven sample prompts, and a few randomly chosen **past** daily puzzles already stored in your database, so the pool grows by seven prompts a day in production. Today's prompts are excluded, which means endless play can never preview the daily dive. Within a run no prompt repeats until the pool is exhausted. Tune the rules in `public/rules.mjs` (`STRIKES`, `STRIKE_TIERS`). Run `npm run db:local` (or `db:remote`) to apply migration `0003_endless.sql`.
+
 ## Architecture
 
 ```text

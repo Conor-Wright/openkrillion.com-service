@@ -2,7 +2,8 @@ import { SITE } from './config.mjs';
 import { documents } from './docs.mjs';
 import { homePage, infoPage } from './html.mjs';
 import { DEMO } from './demo.mjs';
-import { TIERS, normalize, matchAnswer, etDate, resetAt, ROUND_MS, PREVIEW_MS } from '../public/rules.mjs';
+import { BANK } from './bank.mjs';
+import { TIERS, STRIKES, isStrike, normalize, matchAnswer, etDate, resetAt, ROUND_MS, PREVIEW_MS } from '../public/rules.mjs';
 
 const cache = new Map();
 const json = (data, status = 200, extra = {}) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store', ...extra } });
@@ -45,13 +46,49 @@ async function puzzleFor(env, date) {
 async function saveSample(env, puzzle) {
   if (puzzle.sample) await env.DB.prepare('INSERT OR IGNORE INTO puzzles(date,day_number,source,content) VALUES(?,?,?,?)').bind(puzzle.date, puzzle.dayNumber, puzzle.source, JSON.stringify(puzzle)).run();
 }
+// ---- Endless mode -------------------------------------------------------
+// An endless run draws one prompt per round from the bank plus a few stored
+// past daily puzzles. Today's prompts are always excluded so endless play can
+// never preview the daily dive. The chosen prompt is stored per round, so the
+// server (not the client) decides what is asked and which answers match.
+const POOL_PAST_DAYS = 6;
+async function endlessPool(env, today) {
+  const pool = BANK.map(p => ({ src: 'bank', id: p.id, text: p.text }));
+  const rows = (await env.DB.prepare('SELECT date,content FROM puzzles WHERE date<? ORDER BY RANDOM() LIMIT ?').bind(today, POOL_PAST_DAYS).all()).results;
+  for (const row of rows) { try { for (const q of JSON.parse(row.content).prompts) pool.push({ src: row.date, id: q.id, text: q.text }); } catch { /* skip unreadable snapshot */ } }
+  return pool;
+}
+async function endlessAssign(env, run, round) {
+  const get = () => env.DB.prepare('SELECT src,pid,text FROM run_prompts WHERE run_id=? AND round=?').bind(run.id, round).first();
+  const existing = await get(); if (existing) return existing;
+  const today = etDate();
+  const used = new Set((await env.DB.prepare('SELECT text FROM run_prompts WHERE run_id=?').bind(run.id).all()).results.map(r => normalize(r.text)));
+  const todays = new Set((await puzzleFor(env, today)).prompts.map(q => normalize(q.text)));
+  const seen = new Set(), pool = (await endlessPool(env, today)).filter(q => { const k = normalize(q.text); if (todays.has(k) || seen.has(k)) return false; seen.add(k); return true; });
+  const fresh = pool.filter(q => !used.has(normalize(q.text))), choices = fresh.length ? fresh : pool;
+  const pick = choices[Math.floor(Math.random() * choices.length)];
+  await env.DB.prepare('INSERT OR IGNORE INTO run_prompts(run_id,round,src,pid,text) VALUES(?,?,?,?,?)').bind(run.id, round, pick.src, pick.id, pick.text).run();
+  return get();
+}
+async function endlessPrompt(env, row) {
+  if (row.src === 'bank') return BANK.find(p => p.id === row.pid) || null;
+  return (await puzzleFor(env, row.src)).prompts.find(p => p.id === row.pid) || null;
+}
+
 function promptDTO(puzzle) {
   return { date: puzzle.date, dayNumber: puzzle.dayNumber, sample: !!puzzle.sample, source: puzzle.source, resetsAt: resetAt(puzzle.date), prompts: puzzle.prompts.map(({ id, text }) => ({ id, text })) };
 }
 async function state(env, run) {
   const results = (await env.DB.prepare('SELECT round,raw_answer AS rawAnswer,answer,tier,score FROM answers WHERE run_id=? ORDER BY round').bind(run.id).all()).results;
-  const puzzle = await puzzleFor(env, run.date);
-  return { ...promptDTO(puzzle), runId: run.id, mode: run.mode, round: run.next_round, roundStart: run.round_start, pausedAt: run.paused_at || null, serverNow: Date.now(), completed: !!run.completed, results, score: results.reduce((s, r) => s + r.score, 0) };
+  const puzzle = await puzzleFor(env, run.date), dto = promptDTO(puzzle);
+  let endless = {};
+  if (run.endless) {
+    // The current prompt is revealed only once its round is open; prompts[i] is round i.
+    if (!run.completed && run.round_start !== null) await endlessAssign(env, run, run.next_round);
+    dto.prompts = (await env.DB.prepare('SELECT pid AS id,text FROM run_prompts WHERE run_id=? ORDER BY round').bind(run.id).all()).results;
+    endless = { endless: true, strikes: results.filter(isStrike).length, maxStrikes: STRIKES };
+  }
+  return { ...dto, ...endless, runId: run.id, mode: run.mode, round: run.next_round, roundStart: run.round_start, pausedAt: run.paused_at || null, serverNow: Date.now(), completed: !!run.completed, results, score: results.reduce((s, r) => s + r.score, 0) };
 }
 async function ownRun(env, id, player) {
   if (!/^[a-f0-9-]{36}$/.test(id || '')) return null;
@@ -76,6 +113,13 @@ async function api(request, env, url) {
   if (request.method === 'GET' && path === '/api/review') {
     const run = await ownRun(env, url.searchParams.get('run'), player);
     if (!run?.completed) return fail('Finish your dive before opening the answer sheet.', 403);
+    if (run.endless) {
+      const answered = (await env.DB.prepare('SELECT COUNT(*) AS n FROM answers WHERE run_id=?').bind(run.id).first()).n;
+      const rows = (await env.DB.prepare('SELECT round,src,pid FROM run_prompts WHERE run_id=? AND round<? ORDER BY round').bind(run.id, answered).all()).results;
+      const prompts = [];
+      for (const row of rows) { const q = await endlessPrompt(env, row); if (q) prompts.push({ ...q, answers: q.answers.map(a => ({ ...a, score: TIERS[a.tier].score })).sort((a, b) => b.score - a.score || a.answer.localeCompare(b.answer)) }); }
+      return json({ prompts, population: 0, betterThan: null, dist: Array.from({ length: 71 }, () => 0) });
+    }
     const puzzle = await puzzleFor(env, run.date);
     const population = (await env.DB.prepare("SELECT r.id,SUM(a.score) AS score FROM runs r JOIN answers a ON a.run_id=r.id WHERE r.date=? AND r.mode='daily' AND r.completed=1 GROUP BY r.id").bind(run.date).all()).results;
     const own = await state(env, run);
@@ -91,12 +135,12 @@ async function api(request, env, url) {
   let data; try { const raw = await request.text(); if (raw.length > 8000) return fail('Request is too large.', 413); data = JSON.parse(raw); } catch { return fail('Invalid request.'); }
   if (!data || typeof data !== 'object' || Array.isArray(data)) return fail('Invalid request.');
   if (path === '/api/start') {
-    const id = player || crypto.randomUUID(), mode = data.practice === true ? 'practice' : 'daily';
+    const id = player || crypto.randomUUID(), endless = data.endless === true, mode = data.practice === true || endless ? 'practice' : 'daily';
     const puzzle = await puzzleFor(env, date); await saveSample(env, puzzle);
     let run = mode === 'daily' ? await env.DB.prepare("SELECT * FROM runs WHERE player=? AND date=? AND mode='daily'").bind(id, date).first() : null;
     if (!run) {
       const rid = crypto.randomUUID();
-      await env.DB.prepare('INSERT OR IGNORE INTO runs(id,player,date,mode,round_start,created_at) VALUES(?,?,?,?,?,?)').bind(rid, id, date, mode, Date.now() + PREVIEW_MS, Date.now()).run();
+      await env.DB.prepare('INSERT OR IGNORE INTO runs(id,player,date,mode,round_start,created_at,endless) VALUES(?,?,?,?,?,?,?)').bind(rid, id, date, mode, Date.now() + PREVIEW_MS, Date.now(), endless ? 1 : 0).run();
       run = mode === 'daily' ? await env.DB.prepare("SELECT * FROM runs WHERE player=? AND date=? AND mode='daily'").bind(id,date).first() : await ownRun(env,rid,id);
     }
     return json(await state(env, run), 200, { 'Set-Cookie': `ok_player=${id}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000${url.protocol === 'https:' ? '; Secure' : ''}` });
@@ -111,6 +155,12 @@ async function api(request, env, url) {
     }
     return json(await state(env,await ownRun(env,run.id,player)));
   }
+  if (path === '/api/surface') {
+    const run = await ownRun(env, data.runId, player);
+    if (!run || !run.endless) return fail('Endless dive not found.', 404);
+    if (!run.completed) await env.DB.prepare('UPDATE runs SET completed=1,round_start=NULL,paused_at=NULL WHERE id=? AND completed=0').bind(run.id).run();
+    return json(await state(env, await ownRun(env, run.id, player)));
+  }
   if (path === '/api/next') {
     const run = await ownRun(env, data.runId, player);
     if (!run) return fail('Dive not found.',404);
@@ -124,7 +174,8 @@ async function api(request, env, url) {
     if (run.paused_at) return fail('Close the menu to resume your dive.',409);
     if (run.completed || run.round_start === null || data.round !== run.next_round) return json({ state: await state(env, run), alreadyScored: true });
     if (Date.now() < run.round_start && env.LOCAL_DEVELOPMENT !== 'true') return fail('The answer window has not opened yet.',409);
-    const puzzle = await puzzleFor(env,run.date), prompt = puzzle.prompts[run.next_round];
+    const prompt = run.endless ? await endlessPrompt(env, await endlessAssign(env, run, run.next_round)) : (await puzzleFor(env,run.date)).prompts[run.next_round];
+    if (!prompt) return fail('This prompt is unavailable. Start a new dive.', 409);
     const raw = typeof data.answer === 'string' ? data.answer.trim().slice(0,256) : '';
     const late = Date.now() > run.round_start + ROUND_MS;
     // A small network grace period applies only to the client's timed submission.
@@ -135,9 +186,12 @@ async function api(request, env, url) {
     if (match?.correction && data.confirm !== true && !late && !data.timeout && data.previewCorrection !== false) return json({ correction: match.answer, original: raw });
     const result = { round: run.next_round, rawAnswer: raw || null, answer: match?.answer || null, tier: match?.tier || null, score: match ? TIERS[match.tier].score : 0, quip: match?.quip || null, promptText: prompt.text };
     const now = Date.now();
+    // Daily and practice dives end after round 7. Endless dives end on the third strike.
+    const strikes = run.endless ? (await env.DB.prepare('SELECT tier FROM answers WHERE run_id=?').bind(run.id).all()).results.filter(isStrike).length + (isStrike(result) ? 1 : 0) : 0;
+    const done = run.endless ? strikes >= STRIKES : result.round === 6;
     await env.DB.batch([
       env.DB.prepare('INSERT OR IGNORE INTO answers(run_id,round,raw_answer,answer,tier,score,created_at) SELECT id,?,?,?,?,?,? FROM runs WHERE id=? AND next_round=? AND round_start IS NOT NULL AND completed=0').bind(result.round,result.rawAnswer,result.answer,result.tier,result.score,now,run.id,result.round),
-      env.DB.prepare('UPDATE runs SET next_round=?,round_start=NULL,completed=? WHERE id=? AND next_round=? AND EXISTS(SELECT 1 FROM answers WHERE run_id=? AND round=?)').bind(result.round+1,result.round===6?1:0,run.id,result.round,run.id,result.round),
+      env.DB.prepare('UPDATE runs SET next_round=?,round_start=NULL,completed=? WHERE id=? AND next_round=? AND EXISTS(SELECT 1 FROM answers WHERE run_id=? AND round=?)').bind(result.round+1,done?1:0,run.id,result.round,run.id,result.round),
     ]);
     const fresh = await state(env, await ownRun(env,run.id,player));
     const accepted = fresh.results.find(r => r.round === result.round);

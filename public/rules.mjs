@@ -16,6 +16,11 @@ export const BANDS = [
 export const ROUND_MS = 25000;
 export const PREVIEW_MS = 3000;
 export const ROUNDS = 7;
+// Endless mode: a run ends on the third strike. A strike is a miss (nothing
+// scored) or an answer in one of STRIKE_TIERS (the answer everyone blurts out).
+export const STRIKES = 3;
+export const STRIKE_TIERS = ['plankton'];
+export const isStrike = r => !r.tier || STRIKE_TIERS.includes(r.tier);
 export const bandFor = score => [...BANDS].reverse().find(b => score >= b.min) || BANDS[0];
 export const normalize = value => String(value).normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/&/g, 'and').replace(/[^a-z0-9]/g, '');
 export function etDate(now = Date.now()) {
@@ -53,4 +58,9 @@ export function matchAnswer(input, answers) {
 export function shareText(day, results) {
   const score = results.reduce((s, r) => s + r.score, 0);
   return `OpenKrillion #${day} 🦐\n${score}/700 · ${score * 10}m\n${results.map(r => TIERS[r.tier]?.emoji || '⬛').join('')}\nhttps://openkrillion.com`;
+}
+export function shareEndless(results) {
+  const score = results.reduce((s, r) => s + r.score, 0), strikes = results.filter(isStrike).length;
+  const shown = results.slice(0, 40).map(r => TIERS[r.tier]?.emoji || '⬛').join('') + (results.length > 40 ? '…' : '');
+  return `OpenKrillion endless 🦐\n${score} pts · ${score * 10}m · ${results.length} prompts · ${strikes}/${STRIKES} strikes\n${shown}\nhttps://openkrillion.com`;
 }

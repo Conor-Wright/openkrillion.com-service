@@ -4,15 +4,17 @@ import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import worker, { validateReference } from '../src/worker.mjs';
 import { DEMO } from '../src/demo.mjs';
+import { BANK } from '../src/bank.mjs';
 import { SITE } from '../src/config.mjs';
 import { documents, aiLinks } from '../src/docs.mjs';
-import { etDate, resetAt, normalize, matchAnswer, TIERS } from '../public/rules.mjs';
+import { etDate, resetAt, normalize, matchAnswer, TIERS, isStrike, shareEndless } from '../public/rules.mjs';
 import { homePage } from '../src/html.mjs';
 
 function database(){
   const db=new DatabaseSync(':memory:');
   db.exec(readFileSync(new URL('../migrations/0001_initial.sql',import.meta.url),'utf8'));
   db.exec(readFileSync(new URL('../migrations/0002_pause.sql',import.meta.url),'utf8'));
+  db.exec(readFileSync(new URL('../migrations/0003_endless.sql',import.meta.url),'utf8'));
   const prepare=sql=>({
     bind(...args){
       const s=db.prepare(sql);
@@ -96,4 +98,68 @@ test('SSR SEO exposes an expandable guide, correct canonical and no crawler-spec
 });
 test('public docs GET and HEAD are readable UTF-8 and not SPA HTML',async()=>{
   const s=service();for(const path of Object.keys(documents()))for(const method of ['GET','HEAD']){const r=await worker.fetch(new Request('http://localhost:3051'+path,{method}),s.env,{});assert.equal(r.status,200);assert.match(r.headers.get('Content-Type'),/text\/plain; charset=utf-8/);const body=await r.text();if(method==='HEAD')assert.equal(body,'');else{assert.ok(body.startsWith('# OpenKrillion'));assert.ok(!body.includes('<!doctype html>'));}}s.env.DB.close();
+});
+
+const answerFor=(text,tier)=>BANK.find(p=>p.text===text).answers.find(a=>a.tier===tier).answer;
+test('endless bank is well formed: unique ids and texts, valid tiers, no ambiguous answers',()=>{
+  assert.equal(new Set(BANK.map(p=>p.id)).size,BANK.length);
+  assert.equal(new Set(BANK.map(p=>normalize(p.text))).size,BANK.length);
+  assert.ok(BANK.length>=30);
+  for(const p of BANK){
+    assert.ok(p.answers.some(a=>a.tier==='plankton'),p.text+' needs a plankton answer to score strikes against');
+    const owner=new Map();// a key shared by two different answers would make matching ambiguous
+    for(const a of p.answers)for(const k of [a.answer,...(a.aliases||[])].map(normalize)){assert.ok(!owner.has(k)||owner.get(k)===a.answer,`ambiguous key "${k}" in: ${p.text}`);owner.set(k,a.answer);}
+    for(const a of p.answers)assert.ok(TIERS[a.tier],p.text+': '+a.answer);
+  }
+});
+test('strikes are misses and plankton answers',()=>{
+  assert.equal(isStrike({tier:null}),true);assert.equal(isStrike({tier:'plankton'}),true);
+  for(const t of ['tooclever','schooler','rare','deepcut','krillion'])assert.equal(isStrike({tier:t}),false);
+  assert.match(shareEndless([{tier:'rare',score:60},{tier:null,score:0}]),/60 pts · 600m · 2 prompts · 1\/3 strikes/);
+});
+test('endless dive: server picks each prompt, never repeats, never previews the daily, ends on the third strike',async()=>{
+  const s=service();
+  const daily=new Set((await s.call('/api/today')).body.prompts.map(p=>p.text));
+  const start=await s.call('/api/start',{endless:true});const g=start.body;
+  assert.equal(g.endless,true);assert.equal(g.mode,'practice');assert.equal(g.maxStrikes,3);assert.equal(g.strikes,0);assert.equal(g.prompts.length,1);
+  assert.equal((await s.call('/api/review?run='+g.runId)).status,403);
+  const seen=new Set();let state=g,rounds=0;
+  // Good answers never end the dive, even past seven rounds.
+  for(;rounds<9;rounds++){
+    const q=state.prompts[state.round].text;assert.ok(!daily.has(q),'endless asked a daily prompt');assert.ok(!seen.has(q),'prompt repeated');seen.add(q);
+    assert.equal(state.prompts.length,state.round+1);
+    const r=await s.call('/api/answer',{runId:g.runId,round:state.round,answer:answerFor(q,'rare'),confirm:true});
+    assert.equal(r.body.result.score,60);assert.equal(r.body.state.completed,false);assert.equal(r.body.state.strikes,0);
+    state=(await s.call('/api/next',{runId:g.runId})).body;assert.equal(state.round,rounds+1);
+  }
+  // A plankton answer, a timeout, then another plankton answer: three strikes.
+  for(let strike=1;strike<=3;strike++){
+    const q=state.prompts[state.round].text;assert.ok(!seen.has(q));seen.add(q);
+    const body=strike===2?{runId:g.runId,round:state.round,answer:'',timeout:true}:{runId:g.runId,round:state.round,answer:answerFor(q,'plankton'),confirm:true};
+    const r=await s.call('/api/answer',body);
+    assert.equal(r.body.state.strikes,strike);assert.equal(r.body.state.completed,strike===3);
+    if(strike<3)state=(await s.call('/api/next',{runId:g.runId})).body;else state=r.body.state;
+  }
+  assert.equal(state.results.length,12);assert.equal(state.score,9*60+10+0+10);
+  // After the end nothing more can be scored, and the review covers exactly the answered prompts.
+  const after=await s.call('/api/answer',{runId:g.runId,round:12,answer:'x',confirm:true});assert.equal(after.body.alreadyScored,true);assert.equal(after.body.state.results.length,12);
+  const review=await s.call('/api/review?run='+g.runId);assert.equal(review.status,200);
+  assert.equal(review.body.prompts.length,12);assert.equal(review.body.population,0);assert.equal(review.body.betterThan,null);
+  assert.deepEqual(review.body.prompts.map(p=>p.text),state.prompts.slice(0,12).map(p=>p.text));
+  // Endless runs never count towards the daily population or the daily slot.
+  const pop=s.env.DB.prepare("SELECT COUNT(*) AS n FROM runs WHERE mode='daily'");assert.equal((await pop.bind().first()).n,0);
+  const dailyRun=await s.call('/api/start',{});assert.equal(dailyRun.body.endless,undefined);assert.equal(dailyRun.body.prompts.length,7);assert.equal(dailyRun.body.mode,'daily');
+  const nobody=service();assert.equal((await nobody.call('/api/state?run='+g.runId)).status,404);
+  s.env.DB.close();nobody.env.DB.close();
+});
+test('endless dive can surface voluntarily; only endless dives can surface; practice is unchanged',async()=>{
+  const s=service();
+  const e=(await s.call('/api/start',{endless:true})).body;
+  const q=e.prompts[0].text;await s.call('/api/answer',{runId:e.runId,round:0,answer:answerFor(q,'deepcut'),confirm:true});
+  const out=await s.call('/api/surface',{runId:e.runId});assert.equal(out.status,200);assert.equal(out.body.completed,true);assert.equal(out.body.score,85);assert.equal(out.body.prompts.length,1);
+  assert.equal((await s.call('/api/review?run='+e.runId)).body.prompts.length,1);
+  const practice=(await s.call('/api/start',{practice:true})).body;
+  assert.equal((await s.call('/api/surface',{runId:practice.runId})).status,404);
+  assert.equal(practice.endless,undefined);assert.equal(practice.prompts.length,7);
+  s.env.DB.close();
 });
